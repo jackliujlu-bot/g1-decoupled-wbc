@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pt
+*.pth
+*.onnx
+*.mp4
+*.gif
+*.png
+*.jpg
+logs/
+outputs/
+eval_outputs/
+.venv/
+venv/
+.DS_Store
