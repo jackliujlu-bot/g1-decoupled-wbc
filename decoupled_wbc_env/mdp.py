@@ -268,20 +268,45 @@ def feet_air_time_reward(
     threshold_min: float = 0.30,
     threshold_max: float = 0.55,
 ) -> torch.Tensor:
-    """Reward natural swing air-time (0.30-0.55s) when moving; strongly penalize short-hop shuffling."""
+    """Strongly reward natural swing air-time (0.30-0.55s) and heavily penalize rapid <0.25s taps."""
     sensor: ContactSensor = env.scene[sensor_name]
     cmd = env.command_manager.get_command(command_name)[:, :3]
-    is_moving = (torch.norm(cmd, dim=-1) >= 0.05).float()
+    is_moving = (torch.norm(cmd, dim=-1) >= 0.08).float()
 
-    # Detect landing transition
     first_contact = sensor.data.last_air_time > 0.0
     in_contact = sensor.data.found > 0
     just_landed = in_contact & (sensor.data.current_contact_time <= env.step_dt * 1.5) & first_contact
     air_t = torch.clamp(sensor.data.last_air_time, 0.0, threshold_max)
-    # Positive reward for >= threshold_min, stronger penalty for rapid <0.22s taps
-    delta = torch.where(air_t < 0.22, (air_t - 0.22) * 2.5, air_t - threshold_min)
+    # Heavy penalty for rapid <0.26s taps (directly kills 7-8Hz shuffling); strong reward for >=0.30s stride
+    delta = torch.where(
+        air_t < 0.26,
+        -0.5 - 4.0 * (0.26 - air_t),
+        torch.clamp(air_t - 0.26, 0.0, 0.25) * 3.0,
+    )
     rew = torch.sum(delta * just_landed.float(), dim=-1)
     return rew * is_moving
+
+
+def lower_torque_saturation_penalty(
+    env: ManagerBasedRlEnv, soft_ratio: float = 0.72
+) -> torch.Tensor:
+    """Penalize per-joint torque exceeding soft_ratio * peak_limit (keeps ankle/knee well below 5% sat)."""
+    robot: Entity = env.scene["robot"]
+    torques = torch.abs(robot.data.actuator_force[:, :15])
+    limits = torch.tensor(
+        [88, 139, 88, 139, 50, 50, 88, 139, 88, 139, 50, 50, 88, 50, 50],
+        device=env.device,
+        dtype=torch.float32,
+    )
+    excess = torch.clamp(torques / limits - soft_ratio, min=0.0)
+    return torch.sum(torch.square(excess), dim=-1)
+
+
+def lower_dof_vel_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Penalize excessive lower-body joint velocity to discourage high-frequency leg oscillation."""
+    robot: Entity = env.scene["robot"]
+    lower_ids = _get_lower15_joint_ids(env)[:12]
+    return torch.sum(torch.square(robot.data.joint_vel[:, lower_ids]), dim=-1)
 
 
 def gait_phase_contact_reward(

@@ -233,7 +233,7 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
         "feet_air_time": RewardTermCfg(
             func=mdp.feet_air_time_reward,
-            weight=3.0,
+            weight=4.0,
             params={
                 "sensor_name": "feet_ground_contact",
                 "command_name": "wbc_cmd",
@@ -241,23 +241,23 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                 "threshold_max": 0.55,
             },
         ),
-        "gait_phase_contact": RewardTermCfg(
-            func=mdp.gait_phase_contact_reward,
-            weight=0.8,
+        "single_contact": RewardTermCfg(
+            func=mdp.single_foot_contact_walk,
+            weight=0.35,
             params={"sensor_name": "feet_ground_contact", "command_name": "wbc_cmd"},
         ),
         "foot_clearance": RewardTermCfg(
             func=mdp.foot_clearance_reward,
-            weight=0.7,
+            weight=0.5,
             params={
                 "sensor_name": "feet_ground_contact",
                 "command_name": "wbc_cmd",
-                "target_height": 0.10,
+                "target_height": 0.11,
             },
         ),
         "foot_slip": RewardTermCfg(
             func=mdp.foot_slip_penalty,
-            weight=-0.30,
+            weight=-0.35,
             params={"sensor_name": "feet_ground_contact"},
         ),
         "stand_still": RewardTermCfg(
@@ -276,7 +276,16 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
         "action_rate": RewardTermCfg(
             func=mdp.action_rate_l2,
-            weight=-0.035,
+            weight=-0.055,
+        ),
+        "lower_dof_vel": RewardTermCfg(
+            func=mdp.lower_dof_vel_l2,
+            weight=-0.0025,
+        ),
+        "torque_saturation": RewardTermCfg(
+            func=mdp.lower_torque_saturation_penalty,
+            weight=-4.0,
+            params={"soft_ratio": 0.70},
         ),
         "dof_torques": RewardTermCfg(
             func=mdp.lower_dof_torques_l2,
