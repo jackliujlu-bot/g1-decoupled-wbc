@@ -49,7 +49,7 @@
 <div class="container">
   <header>
     <h1>Unitree G1 解耦 WBC（GR00T-WholeBodyControl）4090 从零训练演进报告</h1>
-    <div class="sub">最后更新：2026-12-23 19:18 CST ｜ 硬件：4090 (48GB) ｜ 框架：mjlab + MuJoCo-Warp + RSL-RL ｜ 目标机型：Unitree G1 (29-DoF)</div>
+    <div class="sub">最后更新：2026-12-23 19:22 CST ｜ 硬件：4090 (48GB) ｜ 框架：mjlab + MuJoCo-Warp + RSL-RL ｜ 目标机型：Unitree G1 (29-DoF)</div>
   </header>
 
   <div class="summary-box">
@@ -300,6 +300,40 @@
             </table>
             </div>
             
+        </section>
+        
+        <section class="run-card">
+          <div class="run-header">
+            <div>
+              <h3>#4 v4_sim2real_symmetry — 第 4 轮调参（热启动 v3_3000）：对称约束压步频 + 全套 Sim2Real 域随机化</h3>
+              <div class="meta">时间：2026-12-23 19:22 ｜ Commit：<code>见本次 v4 调参 commit</code></div>
+            </div>
+            <span class="badge running">训练中 (v4 · 冲刺 Sim2Real PASS)</span>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi"><div class="kpi-l">当前进度</div><div class="kpi-v">0 / 1500</div></div>
+            <div class="kpi"><div class="kpi-l">Mean Reward</div><div class="kpi-v">-</div></div>
+            <div class="kpi"><div class="kpi-l">Episode Length</div><div class="kpi-v">-</div></div>
+            <div class="kpi"><div class="kpi-l">Value Loss</div><div class="kpi-v">-</div></div>
+            <div class="kpi"><div class="kpi-l">Action Std</div><div class="kpi-v">-</div></div>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <h4>1. 原因 / 背景</h4>
+              <p>v3_3000 虽达成 12/12 零摔倒、力矩饱和率 &lt;=2.60% 及平地对称差 &lt;=4.3%，但步频 5.8~6.5 Hz 仍高于 &lt;3.8 Hz 红线，且尚未加入真机级 Sim2Real 域随机化（20ms 延迟、PD +/-15%、编码器零偏）。本轮继续不停步，专门攻克自然步频与真机上机鲁棒性。</p>
+              <h4>2. 参数与代码改动内容</h4>
+              <ul><li>封堵跛脚漏洞并压低步频：新增 feet_symmetry_penalty (-2.5) 显式惩罚左右脚悬空/支撑时间差；新增 both_feet_air_penalty (-2.0) 杜绝双脚离地蹦跳；移除 foot_clearance 中的 foot_vel_xy 乘子防止靠甩腿刷分；feet_air_time 权重 4.0-&gt;5.0 并重罚 &lt;0.28s 短步落地；提高 lower_dof_vel (-0.004) 与 action_rate (-0.06)。</li><li>补齐真机 Sim2Real 域随机化：Actor 观测注入 0-20ms 延迟 (delay_max_lag=1)、episode 级常值关节编码器零偏 (+/-0.02 rad) 及加严 IMU 噪声；环境启动时叠加 dr.pd_gains (kp/kd 0.85~1.15) 与 dr.effort_limits (0.90~1.10)。</li><li>升级独立 MuJoCo 验收脚本 scripts/eval_mujoco.py：新增 Sim2Real Gate 4 项压测（20ms 延迟、PD +/-15% &amp; 电机 -10%、零偏 +/-0.02rad + IMU 噪声、+3kg 躯干负重）与 CPU 单步推理 p99 耗时基准（红线 &lt;5 ms）。</li></ul>
+              <h4>3. 遇到的问题与解决结果</h4>
+              <ul><li>正在 4090 上热启动微调 1500 iterations（预计 ~16 分钟），完成后自动跑满 16 场景（Sim + Sim2Real Gate）验收与关键帧实看核查。</li></ul>
+            </div>
+            <div>
+              <h4>关键参数快照</h4>
+              <table><tbody><tr><td><code>resume_from</code></td><td>v3_natural_cadence/model_3000.pt</td></tr><tr><td><code>max_iterations</code></td><td>1500</td></tr><tr><td><code>feet_air_time / feet_symmetry / both_air</code></td><td>5.0 (&lt;0.28s重罚) / -2.5 / -2.0</td></tr><tr><td><code>lower_dof_vel / action_rate</code></td><td>-0.004 / -0.06</td></tr><tr><td><code>Sim2Real DR</code></td><td>delay 0-20ms, PD +/-15%, effort +/-10%, bias +/-0.02rad</td></tr></tbody></table>
+            </div>
+          </div>
+          
         </section>
         
 </div>

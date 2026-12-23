@@ -14,6 +14,7 @@ import argparse
 import collections
 import json
 import math
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -105,7 +106,12 @@ def quat_to_rpy(q: np.ndarray) -> tuple[float, float, float]:
     return roll, pitch, yaw
 
 
-def load_scene_model(robot_xml: Path, friction: float = 0.8, slope_deg: float = 0.0) -> mujoco.MjModel:
+def load_scene_model(
+    robot_xml: Path,
+    friction: float = 0.8,
+    slope_deg: float = 0.0,
+    torso_extra_mass_kg: float = 0.0,
+) -> mujoco.MjModel:
     """Load g1_gear_wbc.xml and attach a ground plane (flat or tilted) + lighting."""
     spec = mujoco.MjSpec.from_file(str(robot_xml))
     spec.option.timestep = SIM_DT
@@ -168,6 +174,13 @@ def load_scene_model(robot_xml: Path, friction: float = 0.8, slope_deg: float = 
             act.ctrllimited = True
             act.ctrlrange = [-float(tlim), float(tlim)]
 
+    # Optional extra payload on torso_link for Sim2Real Gate
+    if abs(torso_extra_mass_kg) > 1e-6:
+        for b in spec.bodies:
+            if b.name == "torso_link":
+                b.mass = float(b.mass) + float(torso_extra_mass_kg)
+                break
+
     # Add light for clean rendering
     light = spec.worldbody.add_light()
     light.pos = [0.0, 0.0, 4.0]
@@ -217,10 +230,31 @@ def run_scenario(
     pushes: list[tuple[float, np.ndarray]] | None = None,
     record_video: Path | None = None,
     keyframe_times: list[float] | None = None,
+    ctrl_delay_steps: int = 0,
+    kp_scale: float = 1.0,
+    kd_scale: float = 1.0,
+    torque_scale: float = 1.0,
+    joint_bias_rad: float = 0.0,
+    imu_noise: bool = False,
+    torso_extra_mass_kg: float = 0.0,
 ) -> tuple[dict, list[tuple[str, np.ndarray]]]:
     """Run one MuJoCo evaluation scenario and collect quantitative + visual telemetry."""
-    model = load_scene_model(robot_xml, friction=friction, slope_deg=slope_deg)
+    model = load_scene_model(
+        robot_xml,
+        friction=friction,
+        slope_deg=slope_deg,
+        torso_extra_mass_kg=torso_extra_mass_kg,
+    )
     data = mujoco.MjData(model)
+    rng = np.random.default_rng(2026)
+    bias_vec = rng.uniform(-joint_bias_rad, joint_bias_rad, size=29).astype(np.float32) if joint_bias_rad > 0 else np.zeros(29, dtype=np.float32)
+    eff_kps = KPS_29 * kp_scale
+    eff_kds = KDS_29 * kd_scale
+    eff_tlim = TORQUE_LIMITS_29 * torque_scale
+    action_queue: collections.deque[np.ndarray] = collections.deque(
+        [np.zeros(15, dtype=np.float32) for _ in range(ctrl_delay_steps + 1)],
+        maxlen=ctrl_delay_steps + 1,
+    )
 
     # Resolve exact joint qpos/qvel/actuator indices matching JOINT_NAMES_29
     qpos_idx = np.array([model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, j)] for j in JOINT_NAMES_29])
@@ -303,6 +337,11 @@ def run_scenario(
 
         # Build 516-dim history obs (oldest -> newest)
         single_obs = build_obs_frame(data, qpos_idx, qvel_idx, loco_cmd, height_cmd, rpy_cmd, action)
+        if joint_bias_rad > 0.0:
+            single_obs[13:42] += bias_vec
+        if imu_noise:
+            single_obs[7:10] += rng.uniform(-0.1, 0.1, size=3).astype(np.float32)
+            single_obs[10:13] += rng.uniform(-0.03, 0.03, size=3).astype(np.float32)
         if step == 0:
             # Fill history with initial observation (same as CircularBuffer on reset)
             for _ in range(6):
@@ -312,23 +351,25 @@ def run_scenario(
 
         obs_516 = np.concatenate(list(obs_hist), axis=0)[None, :].astype(np.float32)
         action = sess.run([out_name], {in_name: obs_516})[0].squeeze().astype(np.float32)
-        target_q[:15] = action * ACTION_SCALE + DEFAULT_ANGLES_15
+        action_queue.append(action.copy())
+        applied_action = action_queue[0]
+        target_q[:15] = applied_action * ACTION_SCALE + DEFAULT_ANGLES_15
         target_q[15:] = arm_target
 
-        # 4 physics substeps @ 200 Hz with explicit PD + torque clipping
+        # 10 physics substeps @ 500 Hz with explicit PD + torque clipping
         l_contact, r_contact = False, False
         step_self_coll = False
         for _ in range(DECIMATION):
             q_cur = data.qpos[qpos_idx]
             dq_cur = data.qvel[qvel_idx]
-            tau = (target_q - q_cur) * KPS_29 - dq_cur * KDS_29
-            tau = np.clip(tau, -TORQUE_LIMITS_29, TORQUE_LIMITS_29)
+            tau = (target_q - q_cur) * eff_kps - dq_cur * eff_kds
+            tau = np.clip(tau, -eff_tlim, eff_tlim)
             data.ctrl[act_idx] = tau
             mujoco.mj_step(model, data)
             total_substeps += 1
 
             # Per-joint torque saturation (>= 0.95 * peak)
-            is_sat = np.abs(tau) >= 0.95 * TORQUE_LIMITS_29
+            is_sat = np.abs(tau) >= 0.95 * eff_tlim
             sat_counts += is_sat.astype(np.int64)
             sat_cur_run = np.where(is_sat, sat_cur_run + 1, 0)
             sat_max_run = np.maximum(sat_max_run, sat_cur_run)
@@ -553,6 +594,51 @@ def main() -> None:
             record_video=vid_path,
             keyframe_times=kfs,
         )
+        all_results.append(res)
+        all_keyframes.extend(frames)
+        status = "PASS" if res["survived"] else f"FAIL(t={res['fall_time_s']}s)"
+        print(
+            f"[{status}] {name:24s} | lin_rmse={res['lin_vel_rmse_mps']:.3f} "
+            f"yaw_rmse={res['yaw_vel_rmse_rps']:.3f} h_mae={res['height_mae_m']:.3f} "
+            f"pitch={res['pitch_rms_deg']:.1f}° roll={res['roll_rms_deg']:.1f}° "
+            f"freq={res['step_freq_hz']:.2f}Hz sym={res['stance_sym_diff_pct']:.1f}% "
+            f"sat15={res['lower15_max_sat_pct']:.2f}%({res['lower15_max_sat_joint']})"
+        )
+
+    # Benchmark single-step CPU ONNX inference latency (Sim2Real Gate: p99 < 5 ms)
+    dummy_516 = np.zeros((1, 516), dtype=np.float32)
+    in_n, out_n = sess.get_inputs()[0].name, sess.get_outputs()[0].name
+    for _ in range(20):
+        sess.run([out_n], {in_n: dummy_516})
+    lat_ms = []
+    for _ in range(500):
+        t0 = time.perf_counter()
+        sess.run([out_n], {in_n: dummy_516})
+        lat_ms.append((time.perf_counter() - t0) * 1000.0)
+    p50_ms, p99_ms = float(np.percentile(lat_ms, 50)), float(np.percentile(lat_ms, 99))
+    print(f"[Sim2Real Latency] CPU ONNX single-step: p50={p50_ms:.3f} ms, p99={p99_ms:.3f} ms (threshold < 5.0 ms)")
+
+    # Sim2Real Gate stress scenarios (delay 20ms, PD +/-15% & strength -10%, bias+IMU noise, +3kg payload)
+    s2r_scenarios = [
+        ("13_s2r_delay_20ms", 8.0, lambda t: (np.array([0.6, 0.0, 0.0]), 0.74, zero_rpy, zero_arm), {"ctrl_delay_steps": 1}),
+        ("14_s2r_pd_mismatch", 8.0, lambda t: (np.array([0.6, 0.0, 0.0]), 0.74, zero_rpy, zero_arm), {"kp_scale": 0.85, "kd_scale": 1.15, "torque_scale": 0.90}),
+        ("15_s2r_bias_noise", 8.0, lambda t: (np.array([0.6, 0.0, 0.0]), 0.74, zero_rpy, zero_arm), {"joint_bias_rad": 0.02, "imu_noise": True}),
+        ("16_s2r_payload_3kg", 8.0, lambda t: (np.array([0.6, 0.0, 0.0]), 0.74, zero_rpy, zero_arm), {"torso_extra_mass_kg": 3.0}),
+    ]
+
+    for name, dur, cmd_fn, kwargs in s2r_scenarios:
+        res, frames = run_scenario(
+            name=name,
+            sess=sess,
+            robot_xml=robot_xml,
+            duration_s=dur,
+            cmd_fn=cmd_fn,
+            friction=0.8,
+            slope_deg=0.0,
+            keyframe_times=[4.0],
+            **kwargs,
+        )
+        res["cpu_p99_ms"] = round(p99_ms, 3)
         all_results.append(res)
         all_keyframes.extend(frames)
         status = "PASS" if res["survived"] else f"FAIL(t={res['fall_time_s']}s)"

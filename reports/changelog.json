@@ -1,6 +1,6 @@
 {
   "project_title": "Unitree G1 解耦 WBC（GR00T-WholeBodyControl）4090 从零训练演进报告",
-  "updated_at": "2026-12-23 19:18 CST",
+  "updated_at": "2026-12-23 19:22 CST",
   "model_summary": {
     "目标任务与接口来源": "NVlabs/GR00T-WholeBodyControl (decoupled_wbc / G1GearWbcPolicy)",
     "机器人型号与自由度": "Unitree G1 EDU 29-DoF（12 腿 + 3 腰由 RL 控制；14 臂完全解耦由上肢插值/IK 控制）",
@@ -673,6 +673,31 @@
           "max_limit_hit_pct": 0.0
         }
       ]
+    },
+    {
+      "id": "v4_sim2real_symmetry",
+      "title": "第 4 轮调参（热启动 v3_3000）：对称约束压步频 + 全套 Sim2Real 域随机化",
+      "date": "2026-12-23 19:22",
+      "status": "running",
+      "status_label": "训练中 (v4 · 冲刺 Sim2Real PASS)",
+      "commit": "见本次 v4 调参 commit",
+      "max_iterations": 1500,
+      "reason": "v3_3000 虽达成 12/12 零摔倒、力矩饱和率 <=2.60% 及平地对称差 <=4.3%，但步频 5.8~6.5 Hz 仍高于 <3.8 Hz 红线，且尚未加入真机级 Sim2Real 域随机化（20ms 延迟、PD +/-15%、编码器零偏）。本轮继续不停步，专门攻克自然步频与真机上机鲁棒性。",
+      "changes": [
+        "封堵跛脚漏洞并压低步频：新增 feet_symmetry_penalty (-2.5) 显式惩罚左右脚悬空/支撑时间差；新增 both_feet_air_penalty (-2.0) 杜绝双脚离地蹦跳；移除 foot_clearance 中的 foot_vel_xy 乘子防止靠甩腿刷分；feet_air_time 权重 4.0->5.0 并重罚 <0.28s 短步落地；提高 lower_dof_vel (-0.004) 与 action_rate (-0.06)。",
+        "补齐真机 Sim2Real 域随机化：Actor 观测注入 0-20ms 延迟 (delay_max_lag=1)、episode 级常值关节编码器零偏 (+/-0.02 rad) 及加严 IMU 噪声；环境启动时叠加 dr.pd_gains (kp/kd 0.85~1.15) 与 dr.effort_limits (0.90~1.10)。",
+        "升级独立 MuJoCo 验收脚本 scripts/eval_mujoco.py：新增 Sim2Real Gate 4 项压测（20ms 延迟、PD +/-15% & 电机 -10%、零偏 +/-0.02rad + IMU 噪声、+3kg 躯干负重）与 CPU 单步推理 p99 耗时基准（红线 <5 ms）。"
+      ],
+      "issues_and_fixes": [
+        "正在 4090 上热启动微调 1500 iterations（预计 ~16 分钟），完成后自动跑满 16 场景（Sim + Sim2Real Gate）验收与关键帧实看核查。"
+      ],
+      "key_params": {
+        "resume_from": "v3_natural_cadence/model_3000.pt",
+        "max_iterations": 1500,
+        "feet_air_time / feet_symmetry / both_air": "5.0 (<0.28s重罚) / -2.5 / -2.0",
+        "lower_dof_vel / action_rate": "-0.004 / -0.06",
+        "Sim2Real DR": "delay 0-20ms, PD +/-15%, effort +/-10%, bias +/-0.02rad"
+      }
     }
   ]
 }

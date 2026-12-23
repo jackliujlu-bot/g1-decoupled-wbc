@@ -73,6 +73,8 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                     params={"command_name": "wbc_cmd", "add_noise": not play},
                     history_length=6,
                     flatten_history_dim=True,
+                    delay_min_lag=0,
+                    delay_max_lag=0 if play else 1,  # 0-20ms Sim2Real control/obs delay DR
                 ),
             },
             concatenate_terms=True,
@@ -179,6 +181,23 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                 },
             },
         ),
+        "pd_gains": EventTermCfg(
+            func=dr.pd_gains,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("robot", actuator_names=(".*",)),
+                "kp_range": (0.85, 1.15),
+                "kd_range": (0.85, 1.15),
+            },
+        ),
+        "effort_limits": EventTermCfg(
+            func=dr.effort_limits,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("robot", actuator_names=(".*",)),
+                "effort_limit_range": (0.90, 1.10),
+            },
+        ),
         "push_robot": EventTermCfg(
             func=envs_mdp.push_by_setting_velocity,
             mode="interval",
@@ -233,13 +252,23 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
         "feet_air_time": RewardTermCfg(
             func=mdp.feet_air_time_reward,
-            weight=4.0,
+            weight=5.0,
             params={
                 "sensor_name": "feet_ground_contact",
                 "command_name": "wbc_cmd",
                 "threshold_min": 0.30,
                 "threshold_max": 0.55,
             },
+        ),
+        "feet_symmetry": RewardTermCfg(
+            func=mdp.feet_symmetry_penalty,
+            weight=-2.5,
+            params={"sensor_name": "feet_ground_contact", "command_name": "wbc_cmd"},
+        ),
+        "both_feet_air": RewardTermCfg(
+            func=mdp.both_feet_air_penalty,
+            weight=-2.0,
+            params={"sensor_name": "feet_ground_contact"},
         ),
         "single_contact": RewardTermCfg(
             func=mdp.single_foot_contact_walk,
@@ -248,11 +277,11 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
         "foot_clearance": RewardTermCfg(
             func=mdp.foot_clearance_reward,
-            weight=0.5,
+            weight=0.4,
             params={
                 "sensor_name": "feet_ground_contact",
                 "command_name": "wbc_cmd",
-                "target_height": 0.11,
+                "target_height": 0.10,
             },
         ),
         "foot_slip": RewardTermCfg(
@@ -276,11 +305,11 @@ def g1_decoupled_wbc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
         "action_rate": RewardTermCfg(
             func=mdp.action_rate_l2,
-            weight=-0.055,
+            weight=-0.06,
         ),
         "lower_dof_vel": RewardTermCfg(
             func=mdp.lower_dof_vel_l2,
-            weight=-0.0025,
+            weight=-0.004,
         ),
         "torque_saturation": RewardTermCfg(
             func=mdp.lower_torque_saturation_penalty,

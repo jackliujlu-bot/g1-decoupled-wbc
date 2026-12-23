@@ -153,9 +153,18 @@ def gear_wbc_single_frame_obs(
     dqj = robot.data.joint_vel[:, jids_29]
 
     if add_noise:
-        ang_vel_b = ang_vel_b + torch.empty_like(ang_vel_b).uniform_(-0.2, 0.2)
-        proj_grav = proj_grav + torch.empty_like(proj_grav).uniform_(-0.05, 0.05)
-        qj = qj + torch.empty_like(qj).uniform_(-0.015, 0.015)
+        # Episode-level constant joint encoder bias (+/-0.02 rad) for Sim2Real robustness
+        bias = getattr(env, "_g1_encoder_bias", None)
+        if bias is None or bias.shape[0] != env.num_envs:
+            bias = torch.empty(env.num_envs, 29, device=env.device).uniform_(-0.02, 0.02)
+            setattr(env, "_g1_encoder_bias", bias)
+        # Re-sample bias for envs that just reset (episode_length_buf <= 1)
+        reset_mask = env.episode_length_buf <= 1
+        if torch.any(reset_mask):
+            bias[reset_mask] = torch.empty(int(reset_mask.sum()), 29, device=env.device).uniform_(-0.02, 0.02)
+        ang_vel_b = ang_vel_b + torch.empty_like(ang_vel_b).uniform_(-0.25, 0.25)
+        proj_grav = proj_grav + torch.empty_like(proj_grav).uniform_(-0.06, 0.06)
+        qj = qj + bias + torch.empty_like(qj).uniform_(-0.015, 0.015)
         dqj = dqj + torch.empty_like(dqj).uniform_(-1.5, 1.5)
 
     omega_scaled = ang_vel_b * 0.5
@@ -268,7 +277,7 @@ def feet_air_time_reward(
     threshold_min: float = 0.30,
     threshold_max: float = 0.55,
 ) -> torch.Tensor:
-    """Strongly reward natural swing air-time (0.30-0.55s) and heavily penalize rapid <0.25s taps."""
+    """Strongly reward natural swing air-time (0.30-0.50s) and heavily penalize rapid <0.28s taps."""
     sensor: ContactSensor = env.scene[sensor_name]
     cmd = env.command_manager.get_command(command_name)[:, :3]
     is_moving = (torch.norm(cmd, dim=-1) >= 0.08).float()
@@ -277,14 +286,39 @@ def feet_air_time_reward(
     in_contact = sensor.data.found > 0
     just_landed = in_contact & (sensor.data.current_contact_time <= env.step_dt * 1.5) & first_contact
     air_t = torch.clamp(sensor.data.last_air_time, 0.0, threshold_max)
-    # Heavy penalty for rapid <0.26s taps (directly kills 7-8Hz shuffling); strong reward for >=0.30s stride
+    # Heavy penalty for rapid <0.28s taps (pushes cadence into 2.4-3.4 Hz); strong reward for 0.30-0.50s
     delta = torch.where(
-        air_t < 0.26,
-        -0.5 - 4.0 * (0.26 - air_t),
-        torch.clamp(air_t - 0.26, 0.0, 0.25) * 3.0,
+        air_t < 0.28,
+        -0.8 - 5.0 * (0.28 - air_t),
+        torch.clamp(air_t - 0.28, 0.0, 0.22) * 3.5,
     )
     rew = torch.sum(delta * just_landed.float(), dim=-1)
     return rew * is_moving
+
+
+def feet_symmetry_penalty(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    command_name: str = "wbc_cmd",
+) -> torch.Tensor:
+    """Penalize left-right asymmetry in air/contact durations (blocks limping reward hacking)."""
+    sensor: ContactSensor = env.scene[sensor_name]
+    cmd = env.command_manager.get_command(command_name)[:, :3]
+    is_moving = (torch.norm(cmd, dim=-1) >= 0.08).float()
+
+    air_diff = torch.abs(sensor.data.last_air_time[:, 0] - sensor.data.last_air_time[:, 1])
+    contact_diff = torch.abs(sensor.data.last_contact_time[:, 0] - sensor.data.last_contact_time[:, 1])
+    return (torch.clamp(air_diff, 0.0, 0.5) + torch.clamp(contact_diff, 0.0, 0.5)) * is_moving
+
+
+def both_feet_air_penalty(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+) -> torch.Tensor:
+    """Penalize flight phase (both feet off ground simultaneously) to prevent hopping."""
+    sensor: ContactSensor = env.scene[sensor_name]
+    n_contacts = torch.sum((sensor.data.found > 0).float(), dim=-1)
+    return (n_contacts == 0.0).float()
 
 
 def lower_torque_saturation_penalty(
@@ -366,7 +400,8 @@ def foot_clearance_reward(
     in_swing = (sensor.data.found == 0).float()
 
     clearance_err = torch.square(sole_z - target_height)
-    rew = torch.sum(torch.exp(-clearance_err / (0.04 * 0.04)) * in_swing * torch.clamp(foot_vel_xy, 0.0, 1.5), dim=-1)
+    # Remove foot_vel_xy multiplier so policy cannot farm clearance reward by rapid leg flapping
+    rew = torch.sum(torch.exp(-clearance_err / (0.04 * 0.04)) * in_swing, dim=-1)
     return rew * is_moving
 
 
