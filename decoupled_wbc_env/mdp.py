@@ -265,22 +265,47 @@ def feet_air_time_reward(
     env: ManagerBasedRlEnv,
     sensor_name: str = "feet_ground_contact",
     command_name: str = "wbc_cmd",
-    threshold_min: float = 0.25,
+    threshold_min: float = 0.30,
     threshold_max: float = 0.55,
 ) -> torch.Tensor:
-    """Reward natural swing air-time (0.25-0.55s) when walking; prevents high-freq shuffling."""
+    """Reward natural swing air-time (0.30-0.55s) when moving; strongly penalize short-hop shuffling."""
     sensor: ContactSensor = env.scene[sensor_name]
     cmd = env.command_manager.get_command(command_name)[:, :3]
     is_moving = (torch.norm(cmd, dim=-1) >= 0.05).float()
 
-    # Reward upon landing (first contact after air phase)
+    # Detect landing transition
     first_contact = sensor.data.last_air_time > 0.0
     in_contact = sensor.data.found > 0
-    # Detect landing transition via current_contact_time small while in_contact
     just_landed = in_contact & (sensor.data.current_contact_time <= env.step_dt * 1.5) & first_contact
     air_t = torch.clamp(sensor.data.last_air_time, 0.0, threshold_max)
-    rew = torch.sum((air_t - threshold_min) * just_landed.float(), dim=-1)
+    # Positive reward for >= threshold_min, stronger penalty for rapid <0.22s taps
+    delta = torch.where(air_t < 0.22, (air_t - 0.22) * 2.5, air_t - threshold_min)
+    rew = torch.sum(delta * just_landed.float(), dim=-1)
     return rew * is_moving
+
+
+def gait_phase_contact_reward(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    command_name: str = "wbc_cmd",
+) -> torch.Tensor:
+    """Encourage symmetric alternating L/R stance matching natural ~2.6 steps/s cadence during motion."""
+    sensor: ContactSensor = env.scene[sensor_name]
+    cmd_term = env.command_manager.get_term(command_name)
+    cmd = cmd_term.command[:, :3]
+    is_moving = (torch.norm(cmd, dim=-1) >= 0.08).float()
+
+    phase = cmd_term.gait_phase  # [0, 1)
+    # L stance in [0, 0.55), R stance in [0.5, 1.0) or [0, 0.05) -> slight double-support overlap
+    l_des_contact = (phase < 0.55).float()
+    r_des_contact = ((phase >= 0.50) | (phase < 0.05)).float()
+
+    l_act = (sensor.data.found[:, 0] > 0).float()
+    r_act = (sensor.data.found[:, 1] > 0).float()
+
+    l_match = 1.0 - torch.abs(l_act - l_des_contact)
+    r_match = 1.0 - torch.abs(r_act - r_des_contact)
+    return 0.5 * (l_match + r_match) * is_moving
 
 
 def single_foot_contact_walk(
@@ -368,11 +393,11 @@ def feet_distance_penalty(
 
 
 def lower_joint_deviation_l1(env: ManagerBasedRlEnv) -> torch.Tensor:
-    """Gentle regularization on hip_roll, hip_yaw, ankle_roll to keep clean gait posture."""
+    """Gentle regularization on hip_roll & ankle_roll (do NOT penalize hip_yaw so turning is free)."""
     robot: Entity = env.scene["robot"]
     lower_ids = _get_lower15_joint_ids(env)
-    # Indices within lower15: hip_roll(1,7), hip_yaw(2,8), ankle_roll(5,11)
-    reg_idx = lower_ids[[1, 2, 5, 7, 8, 11]]
+    # Indices within lower15: hip_roll(1,7), ankle_roll(5,11)
+    reg_idx = lower_ids[[1, 5, 7, 11]]
     return torch.sum(torch.abs(robot.data.joint_pos[:, reg_idx]), dim=-1)
 
 

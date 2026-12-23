@@ -70,9 +70,15 @@ TORQUE_LIMITS_29 = np.array([
 
 CMD_SCALE = np.array([2.0, 2.0, 0.5], dtype=np.float32)
 ACTION_SCALE = 0.25
-SIM_DT = 0.005
-DECIMATION = 4
+SIM_DT = 0.002  # 500 Hz explicit PD substeps (matches humanoid-locomotion-eval Gate 0)
+DECIMATION = 10
 CTRL_DT = SIM_DT * DECIMATION  # 0.02s (50 Hz)
+
+# Reflected rotor inertia (armature) matching Unitree G1 actuators in g1_wbc_robot.py
+ARMATURE_5020 = 0.003609725
+ARMATURE_7520_14 = 0.010177520
+ARMATURE_7520_22 = 0.025101925
+ARMATURE_4010 = 0.004250000
 
 
 def quat_rotate_inverse(q: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -120,23 +126,52 @@ def load_scene_model(robot_xml: Path, friction: float = 0.8, slope_deg: float = 
     mat.texrepeat = [15.0, 15.0]
     mat.reflectance = 0.1
 
-    # Add ground plane geom
-    floor = spec.worldbody.add_geom()
-    floor.name = "floor"
-    floor.type = mujoco.mjtGeom.mjGEOM_PLANE
-    floor.size = [50.0, 50.0, 0.05]
+    # Update existing floor geom or add one if absent
+    floor = None
+    for g in spec.worldbody.geoms:
+        if g.name == "floor" or g.type == mujoco.mjtGeom.mjGEOM_PLANE:
+            floor = g
+            break
+    if floor is None:
+        floor = spec.worldbody.add_geom()
+        floor.name = "floor"
+        floor.type = mujoco.mjtGeom.mjGEOM_PLANE
+        floor.size = [50.0, 50.0, 0.05]
     floor.material = "groundplane_mat"
     floor.friction = [friction, 0.005, 0.0001]
     if abs(slope_deg) > 1e-6:
         rad = math.radians(slope_deg)
-        # Pitch ground plane about Y axis so +X goes uphill
         floor.quat = [math.cos(-rad / 2.0), 0.0, math.sin(-rad / 2.0), 0.0]
 
-    # Add directional light for clean rendering
+    # Set exact motor reflected inertia (armature) matching training actuators
+    for j in spec.joints:
+        if "hip_pitch" in j.name or "hip_yaw" in j.name or "waist_yaw" in j.name:
+            j.armature = ARMATURE_7520_14
+        elif "hip_roll" in j.name or "knee" in j.name:
+            j.armature = ARMATURE_7520_22
+        elif "ankle" in j.name or "waist_roll" in j.name or "waist_pitch" in j.name:
+            j.armature = ARMATURE_5020 * 2.0
+        elif "wrist_pitch" in j.name or "wrist_yaw" in j.name:
+            j.armature = ARMATURE_4010
+        elif j.name in JOINT_NAMES_29:
+            j.armature = ARMATURE_5020
+
+    # Ensure 29 joint torque actuators exist (mjlab's g1.xml defines joints without XML actuators)
+    existing_act = {a.name for a in spec.actuators}
+    for jname, tlim in zip(JOINT_NAMES_29, TORQUE_LIMITS_29):
+        if jname not in existing_act:
+            act = spec.add_actuator()
+            act.name = jname
+            act.target = jname
+            act.trntype = mujoco.mjtTrn.mjTRN_JOINT
+            act.gear = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            act.ctrllimited = True
+            act.ctrlrange = [-float(tlim), float(tlim)]
+
+    # Add light for clean rendering
     light = spec.worldbody.add_light()
     light.pos = [0.0, 0.0, 4.0]
     light.dir = [0.0, 0.0, -1.0]
-    light.directional = True
 
     model = spec.compile()
     return model

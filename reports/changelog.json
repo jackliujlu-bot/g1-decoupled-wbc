@@ -1,6 +1,6 @@
 {
   "project_title": "Unitree G1 解耦 WBC（GR00T-WholeBodyControl）4090 从零训练演进报告",
-  "updated_at": "2026-12-23 18:16 CST",
+  "updated_at": "2026-12-23 18:30 CST",
   "model_summary": {
     "目标任务与接口来源": "NVlabs/GR00T-WholeBodyControl (decoupled_wbc / G1GearWbcPolicy)",
     "机器人型号与自由度": "Unitree G1 EDU 29-DoF（12 腿 + 3 腰由 RL 控制；14 臂完全解耦由上肢插值/IK 控制）",
@@ -8,40 +8,70 @@
     "Critic 网络结构与参数量": "MLP (529 -> 512 -> 256 -> 128 -> 1, ELU) + EmpiricalNormalization，约 436,737 参数（~0.44M）",
     "Actor 观测空间（零特权泄漏）": "516 维 = 6 帧历史 (oldest -> newest) × 86 维 [cmd*scale(3), height(1), rpy(3), ang_vel*0.5(3), grav(3), q29-def(29), dq29*0.05(29), last_act15(15)]",
     "动作空间与 PD 增益": "15 维 (action_scale=0.25)，Kp=[150,150,150,200,40,40]×2+[250,250,250]，Kd=[2,2,2,4,2,2]×2+[5,5,5]",
-    "仿真与控制频率": "200 Hz 物理子步 (dt=0.005s) / 50 Hz 策略控制 (decimation=4)，训练端使用 MuJoCo-Warp 4096 并行环境"
+    "仿真与控制频率": "200 Hz 训练子步 / 500 Hz 独立 MuJoCo 显式 PD 验收 / 50 Hz 策略控制，4096 并行环境"
   },
   "runs": [
     {
       "id": "v1_scratch",
       "title": "首轮基线：严格对齐 GR00T Decoupled WBC 接口的 4090 从零训练",
       "date": "2026-12-23 18:12",
-      "status": "running",
-      "status_label": "训练中 (v1)",
-      "commit": "初始化提交（见本次 commit）",
+      "status": "conditional",
+      "status_label": "阶段中止 · 发现两项硬伤",
+      "commit": "fd72098",
       "max_iterations": 3000,
       "reason": "官方仓库 decoupled_wbc 仅提供预训练 ONNX 权重与推理部署代码，未开源 RL 训练代码。本轮严格按 g1_gear_wbc_policy.py 与 g1_gear_wbc.yaml 的观测、动作、PD 与物理步长规范，在 4090 上从零构建 MuJoCo-Warp 并行训练管线并启动首轮基线训练。",
       "changes": [
         "搭建 decoupled_wbc_env（G1 29-DoF 全连杆自碰撞、15-DoF 下肢+腰部 RL 动作、14-DoF 独立平滑随机上肢运动解耦）。",
         "构建零特权泄漏的 86×6=516 维 Actor 观测与含真值线速度/接触力的 529 维 Critic 观测。",
-        "配置核心域随机化：脚底摩擦 [0.3, 1.2]、躯干附加质量 [-1, +3] kg、质心偏移、定时水平推搡扰动。",
-        "冒烟测试后修复 rsl-rl-lib 5.5.2 ONNX 导出接口，并将 stand_still 惩罚系数从 (2.0, 0.05) 微调至 (1.2, 0.02) 避免早期过度压制探索。"
+        "配置核心域随机化：脚底摩擦 [0.3, 1.2]、躯干附加质量 [-1, +3] kg、质心偏移、定时水平推搡扰动。"
       ],
       "issues_and_fixes": [
-        "问题 1：rsl-rl-lib 5.5.2 的 MLPModel.as_onnx() 不支持 verbose 参数 -> 改为无参调用并用 torch.onnx.export (opset 17) 导出。",
-        "验证结果：Gate 0 导出校验通过，单帧最大绝对误差 2.533e-07，100 步连续历史滚窗最大误差 5.960e-07（远低于 1e-4 红线）。",
-        "当前状态：4096 并行环境在 RTX 4090 上稳定运行（~145k steps/s），正在持续监控收敛走势，待完成后执行全套独立 MuJoCo 验收。"
+        "正面结果（model_1000.pt 独立 MuJoCo 抽检）：静立零漂移 (0.018m, 0Hz踏步)、下蹲 0.58m 误差 6mm、平地 0.6/1.0 m/s 线速度 RMSE 仅 0.126/0.104 m/s，全场景零摔倒、力矩饱和率 0.00%。",
+        "暴露硬伤 1（原地转向失效）：turn0.8 场景 yaw_rmse=0.814 rad/s、几乎不转；训练日志 track_ang_vel_z 卡在 0.122。根因：std=0.25 过窄导致大误差处梯度消失，且 lower_joint_dev 惩罚了 hip_yaw。",
+        "暴露硬伤 2（高频碎步）：walk0.6/1.0 步频高达 10.0~10.4 Hz（远超 <3.8 Hz 红线）且伴随偏航抖动。根因：缺少步态相位节奏约束，feet_air_time 对短悬空碎步惩罚不足，action_rate 偏小。",
+        "修复评测端：独立 MuJoCo 评测脚本补齐与训练一致的电机转子反射惯量 (armature) 及 500 Hz 显式 PD 子步，消除 200 Hz 显式欧拉发散问题。"
       ],
       "key_params": {
         "num_envs": 4096,
-        "max_iterations": 3000,
-        "num_steps_per_env": 24,
-        "learning_rate": "1e-3 (adaptive, desired_kl=0.01)",
-        "entropy_coef": 0.008,
-        "track_lin_vel_xy / ang_vel_z": "2.2 / 1.2",
-        "track_base_height / torso_rpy": "2.0 / 1.2",
-        "feet_air_time / foot_clearance": "1.5 / 0.6",
-        "stand_still / feet_distance": "-1.0 / -1.5",
-        "action_rate / dof_torques / self_coll": "-0.015 / -1.5e-5 / -1.0"
+        "stopped_at_iter": "~1100 / 3000",
+        "track_lin_vel_xy / ang_vel_z": "2.2 (std=0.25) / 1.2 (std=0.25)",
+        "feet_air_time / single_contact": "1.5 (min=0.22s) / 0.4",
+        "lower_joint_dev": "-0.15 (含 hip_yaw)",
+        "action_rate": -0.015
+      },
+      "mujoco_eval": [
+        {"scenario": "v1_1000_stand", "survived": true, "lin_vel_rmse_mps": 0.020, "yaw_vel_rmse_rps": 0.019, "height_mae_m": 0.008, "pitch_rms_deg": "-", "roll_rms_deg": "-", "step_freq_hz": 0.0, "stance_sym_diff_pct": 0.0, "lower15_max_sat_pct": 0.0, "lower15_max_sat_joint": "none"},
+        {"scenario": "v1_1000_walk0.6", "survived": true, "lin_vel_rmse_mps": 0.126, "yaw_vel_rmse_rps": 0.602, "height_mae_m": 0.003, "pitch_rms_deg": "-", "roll_rms_deg": "-", "step_freq_hz": 10.4, "stance_sym_diff_pct": 9.4, "lower15_max_sat_pct": 0.0, "lower15_max_sat_joint": "none"},
+        {"scenario": "v1_1000_walk1.0", "survived": true, "lin_vel_rmse_mps": 0.104, "yaw_vel_rmse_rps": 1.040, "height_mae_m": 0.003, "pitch_rms_deg": "-", "roll_rms_deg": "-", "step_freq_hz": 10.0, "stance_sym_diff_pct": 0.0, "lower15_max_sat_pct": 0.0, "lower15_max_sat_joint": "none"},
+        {"scenario": "v1_1000_turn0.8", "survived": true, "lin_vel_rmse_mps": 0.010, "yaw_vel_rmse_rps": 0.814, "height_mae_m": 0.002, "pitch_rms_deg": "-", "roll_rms_deg": "-", "step_freq_hz": 0.0, "stance_sym_diff_pct": 0.0, "lower15_max_sat_pct": 0.0, "lower15_max_sat_joint": "none"},
+        {"scenario": "v1_1000_squat0.58", "survived": true, "lin_vel_rmse_mps": 0.017, "yaw_vel_rmse_rps": 0.014, "height_mae_m": 0.006, "pitch_rms_deg": "-", "roll_rms_deg": "-", "step_freq_hz": 0.0, "stance_sym_diff_pct": 0.0, "lower15_max_sat_pct": 0.0, "lower15_max_sat_joint": "none"}
+      ]
+    },
+    {
+      "id": "v2_gait_yaw_tune",
+      "title": "第 2 轮调参：根治 10 Hz 高频碎步与原地转向失效",
+      "date": "2026-12-23 18:30",
+      "status": "running",
+      "status_label": "训练中 (v2)",
+      "commit": "见本次 v2 调参 commit",
+      "max_iterations": 2500,
+      "reason": "针对 v1_scratch 在 1000 iter 独立 MuJoCo 抽检中暴露的两大硬伤（10 Hz 高频碎步 + 原地转向失效），在不改动 Actor 516 维部署接口的前提下，重构转向奖励梯度、步态相位引导与动作平滑约束，重新从零训练。",
+      "changes": [
+        "转向修复：track_ang_vel_z 权重 1.2 -> 2.2、核宽 std 0.25 -> 0.50（恢复大角速度误差梯度）；lower_joint_dev 移除 hip_yaw 惩罚；commands.py 增加 20% 专属原地转向采样工况。",
+        "步态自然化：新增 gait_phase_contact 交替支撑相位引导（周期 0.76s ≈ 2.6 steps/s，仅用于奖励计算，不改变 Actor 观测）；feet_air_time 权重 1.5 -> 3.0、目标悬空 0.22s -> 0.30s 并对 <0.22s 碎步落地加倍扣分。",
+        "平滑与防打滑：action_rate 权重 -0.015 -> -0.035，foot_slip -0.25 -> -0.30，foot_clearance 目标抬脚净空 0.09m -> 0.10m (权重 0.7)。"
+      ],
+      "issues_and_fixes": [
+        "正在 4090 上从零训练 2500 iters（预计 ~28 分钟），完成后导出 ONNX 并执行全套 12 场景独立 MuJoCo 验收及关键帧视觉核查。"
+      ],
+      "key_params": {
+        "num_envs": 4096,
+        "max_iterations": 2500,
+        "track_lin_vel_xy / ang_vel_z": "2.4 (std=0.25) / 2.2 (std=0.50)",
+        "rel_standing / rel_pure_turn": "20% / 20%",
+        "feet_air_time / gait_phase": "3.0 (min=0.30s) / 0.8 (T=0.76s)",
+        "lower_joint_dev": "-0.12 (仅 hip_roll & ankle_roll)",
+        "action_rate / foot_slip": "-0.035 / -0.30"
       }
     }
   ]

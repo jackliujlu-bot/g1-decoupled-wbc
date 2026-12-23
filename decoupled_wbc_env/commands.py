@@ -35,10 +35,12 @@ class DecoupledWbcCommandCfg(CommandTermCfg):
         torso_yaw: tuple[float, float] = (-0.35, 0.35)
 
     ranges: Ranges = field(default_factory=Ranges)
-    rel_standing_envs: float = 0.25
+    rel_standing_envs: float = 0.20
+    rel_pure_turn_envs: float = 0.20  # Dedicated in-place turning envs
     rel_nominal_height: float = 0.55
     rel_nominal_rpy: float = 0.65
     nominal_height: float = 0.74
+    gait_period_s: float = 0.76  # ~2.6 steps/s natural humanoid cadence
     upper_body_resample_interval_s: tuple[float, float] = (2.0, 4.5)
     upper_body_max_speed: float = 2.0  # rad/s smooth interpolation
     rel_upper_body_active: float = 0.75  # 75% envs move arms independently
@@ -68,6 +70,7 @@ class DecoupledWbcCommand(CommandTerm):
         self.wbc_cmd = torch.zeros(self.num_envs, 7, device=self.device)
         self.wbc_cmd[:, 3] = cfg.nominal_height
         self.is_standing_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.gait_phase = torch.zeros(self.num_envs, device=self.device)
 
         # Resolve upper body (14-DoF arm) joint indices in entity
         arm_ids, _ = self.robot.find_joints(UPPER_BODY_ARM_JOINTS, preserve_order=True)
@@ -134,9 +137,20 @@ class DecoupledWbcCommand(CommandTerm):
 
         # Zero out small velocities to create clean standing deadzone
         small_vel = torch.norm(self.wbc_cmd[env_ids, :3], dim=-1) < 0.12
-        stand_mask = (torch.rand(n, device=self.device) < self.cfg.rel_standing_envs) | small_vel
+        mode_r = torch.rand(n, device=self.device)
+        stand_mask = (mode_r < self.cfg.rel_standing_envs) | small_vel
+        pure_turn_mask = (~stand_mask) & (mode_r < self.cfg.rel_standing_envs + self.cfg.rel_pure_turn_envs)
+
         self.is_standing_env[env_ids] = stand_mask
         self.wbc_cmd[env_ids[stand_mask], :3] = 0.0
+        # Dedicated in-place turning (vx=0, vy=0, |vyaw| >= 0.35)
+        if torch.any(pure_turn_mask):
+            pt_ids = env_ids[pure_turn_mask]
+            self.wbc_cmd[pt_ids, 0:2] = 0.0
+            sign = torch.where(torch.rand(len(pt_ids), device=self.device) < 0.5, -1.0, 1.0)
+            mag = torch.empty(len(pt_ids), device=self.device).uniform_(0.35, 1.0)
+            self.wbc_cmd[pt_ids, 2] = sign * mag
+        self.gait_phase[env_ids] = torch.rand(n, device=self.device)
 
         # Sample height command
         h_walk = torch.empty(n, device=self.device).uniform_(*self.cfg.ranges.base_height_walk)
@@ -162,6 +176,8 @@ class DecoupledWbcCommand(CommandTerm):
 
     def _update_command(self, env_ids: torch.Tensor | None = None) -> None:
         dt = self._env.step_dt
+        # Advance gait phase (used only in reward shaping, never fed to Actor)
+        self.gait_phase = torch.remainder(self.gait_phase + dt / self.cfg.gait_period_s, 1.0)
         self.upper_time_left -= dt
         resample_ids = torch.where(self.upper_time_left <= 0.0)[0]
         if len(resample_ids) > 0:
